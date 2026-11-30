@@ -1,0 +1,6 @@
+[
+ {"name": "Maverik", "cat": "Gas station", "lat": 38.308357, "lon": -104.662227, "addr": "3620 N Pueblo Blvd", "city": "Pueblo", "e0": "87",
+  "source": "https://locations.maverik.com/co/pueblo/3620-north-pueblo-boulevard (checked 2026-11-27)"},
+ {"name": "Maverik", "cat": "Gas station", "lat": 38.216491, "lon": -104.619414, "addr": "1001 S Pueblo Blvd", "city": "Pueblo", "e0": "87",
+  "source": "https://locations.maverik.com/co/pueblo/1001-south-pueblo-boulevard (checked 2026-11-27)"}
+]
