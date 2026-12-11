@@ -11,16 +11,21 @@ Output: assets/places/places.json
   {"v": 1,
    "cats":   ["Gas station", "Grocery", ...],
    "cities": ["", "Pueblo", "Colorado Springs", ...],
-   "p": [[name, cat_index, lat*1e5, lon*1e5, "1234 Main St", city_index, ethanol_free?], ...]}
-The 7th item is only there for stations with ethanol-free gas: the octane grades ("87 91") or "yes".
+   "p": [[name, cat_index, lat*1e5, lon*1e5, "1234 Main St", city_index, ethanol_free?, details?], ...]}
+The 7th item is the ethanol-free octane grades ("87 91"), "yes", or "" when there is none (left off when
+there are no details either). The 8th is an object of details shown on the place card, left off when empty:
+  h opening hours (OSM syntax)  t phone  w website (domain)  f fuel types  v EV plugs  n EV network
+  dt drive-through  r restrooms  c cuisine  pop population  e elevation in feet  s Wikipedia blurb  x "o" from Overture
 Ethanol-free data (c) pure-gas.org, CC BY-NC 4.0.
+Extra businesses, phones and websites: Overture Maps places (CDLA Permissive 2.0 / Apache 2.0 / CC0), no OSM data in it.
+Blurbs: Wikipedia (CC BY-SA 4.0), from the place's OSM wikipedia or wikidata tag.
 
 Only named places are kept. Street addresses are not indexed; the launcher hands
 anything it can't find to Google Maps instead.
 
 Usage: python3 tools/fetch_places.py [output_dir] [input.osm.pbf]
 """
-import html, json, math, os, re, sys, time, urllib.request
+import html, json, math, os, re, sys, time, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 
 import osmium
@@ -93,6 +98,329 @@ def classify(tags):
     return None
 
 
+# ---- details for the place card ----
+SOCKETS = (('type1_combo', 'CCS'), ('nacs', 'NACS'), ('tesla_supercharger', 'Tesla'), ('chademo', 'CHAdeMO'),
+           ('type1', 'J1772'), ('type2', 'Type 2'))
+
+
+def fmt_phone(v):
+    v = (v or '').split(';')[0].strip()
+    d = re.sub(r'\D', '', v)
+    if len(d) == 11 and d[0] == '1':
+        d = d[1:]
+    if len(d) == 10:
+        return '(%s) %s-%s' % (d[:3], d[3:6], d[6:])
+    return v[:20] if d else ''
+
+
+def fmt_web(v):
+    v = (v or '').split(';')[0].strip().lower()
+    v = re.sub(r'^[a-z]+://', '', v)
+    v = re.sub(r'^www\.', '', v)
+    return v.split('/')[0].split('?')[0][:40]
+
+
+def yes(v):
+    return (v or '').lower() in ('yes', 'designated', 'customers')
+
+
+def feet(v):
+    m = re.match(r'^\s*(-?\d+(?:\.\d+)?)\s*(ft|\')?', v or '')
+    if not m:
+        return 0
+    x = float(m.group(1))
+    return int(round(x if m.group(2) else x * 3.28084))
+
+
+def details(tags):
+    d = {}
+    oh = (tags.get('opening_hours') or '').strip()
+    if oh and len(oh) <= 160:
+        d['h'] = oh
+    t = fmt_phone(tags.get('phone') or tags.get('contact:phone'))
+    if t:
+        d['t'] = t
+    w = fmt_web(tags.get('website') or tags.get('contact:website') or tags.get('url'))
+    if w and '.' in w:
+        d['w'] = w
+    if tags.get('amenity') == 'fuel':
+        f = []
+        if yes(tags.get('fuel:diesel')):
+            f.append('Diesel')
+        if yes(tags.get('fuel:e85')):
+            f.append('E85')
+        if yes(tags.get('fuel:lpg')) or yes(tags.get('fuel:propane')):
+            f.append('Propane')
+        if yes(tags.get('hgv')):
+            f.append('Truck stop')
+        if f:
+            d['f'] = ' · '.join(f)
+        if yes(tags.get('toilets')):
+            d['r'] = 1
+    if tags.get('amenity') == 'charging_station':
+        v = []
+        for k, lab in SOCKETS:
+            n = (tags.get('socket:' + k) or '').strip()
+            if n.isdigit() and int(n) > 0:
+                v.append('%s ×%s' % (lab, n))
+            elif yes(n):
+                v.append(lab)
+        if v:
+            d['v'] = ' · '.join(v[:3])
+        net = (tags.get('network') or tags.get('operator') or '').strip()
+        if net:
+            d['n'] = net[:30]
+    if yes(tags.get('drive_through')):
+        d['dt'] = 1
+    cu = [c.strip().replace('_', ' ').title() for c in (tags.get('cuisine') or '').split(';') if c.strip()]
+    if cu:
+        d['c'] = ', '.join(cu[:3])[:40]
+    pop = re.sub(r'[,\s]', '', tags.get('population') or '')
+    if tags.get('place') and pop.isdigit() and int(pop) > 0:
+        d['pop'] = int(pop)
+    e = feet(tags.get('ele'))
+    if e > 2000 and (tags.get('natural') or tags.get('place') or tags.get('tourism') in ('viewpoint', 'camp_site')):
+        d['e'] = e
+    return d
+
+
+def set_e0(row, g):
+    while len(row) < 7:
+        row.append('')
+    row[6] = g
+
+
+def set_det(row, d):
+    if not d:
+        return
+    while len(row) < 7:
+        row.append('')
+    if len(row) < 8:
+        row.append({})
+    for k, v in d.items():
+        row[7].setdefault(k, v)
+
+
+def trim_rows(rows):
+    for r in rows:
+        if len(r) > 7 and not r[7]:
+            del r[7:]
+        if len(r) == 7 and not r[6]:
+            del r[6:]
+
+
+# ---- Overture Maps places: businesses the OSM list is missing, and phones/websites for ones it has ----
+CO = dict(west=-109.06, east=-102.04, south=36.99, north=41.01)   # Colorado is a rectangle
+OV_CAT = {
+    'restaurant': 'Restaurant', 'casual_eatery': 'Restaurant', 'fast_food_restaurant': 'Fast food', 'fast_food': 'Fast food',
+    'pizza_restaurant': 'Restaurant', 'mexican_restaurant': 'Restaurant', 'chinese_restaurant': 'Restaurant',
+    'cafe': 'Cafe', 'coffee_shop': 'Cafe', 'bakery': 'Bakery', 'bar': 'Bar', 'pub': 'Pub', 'brewery': 'Bar',
+    'ice_cream_shop': 'Ice cream', 'gas_station': 'Gas station', 'fuel_station': 'Gas station',
+    'grocery_store': 'Grocery store', 'supermarket': 'Grocery store', 'convenience_store': 'Convenience store',
+    'pharmacy': 'Pharmacy', 'drugstore': 'Pharmacy', 'hotel': 'Hotel', 'motel': 'Motel', 'bed_and_breakfast': 'Guest house',
+    'bank': 'Bank', 'credit_union': 'Bank', 'atm': 'ATM', 'auto_repair': 'Auto repair', 'automotive_repair': 'Auto repair',
+    'auto_parts_store': 'Auto parts', 'car_dealer': 'Car dealer', 'tire_shop': 'Tire shop', 'car_wash': 'Car wash',
+    'hardware_store': 'Hardware store', 'home_improvement_store': 'Hardware store', 'department_store': 'Department store',
+    'discount_store': 'Discount store', 'clothing_store': 'Clothing store', 'shoe_store': 'Shoe store', 'pet_store': 'Pet store',
+    'sporting_goods_store': 'Sporting goods', 'electronics_store': 'Electronics store', 'furniture_store': 'Furniture store',
+    'liquor_store': 'Liquor store', 'cannabis_dispensary': 'Dispensary', 'florist': 'Florist', 'bookstore': 'Bookstore',
+    'hair_salon': 'Hair salon', 'barber': 'Hair salon', 'beauty_salon': 'Beauty salon', 'nail_salon': 'Beauty salon',
+    'laundromat': 'Laundromat', 'dry_cleaner': 'Dry cleaner', 'post_office': 'Post office', 'library': 'Library',
+    'hospital': 'Hospital', 'clinic': 'Clinic', 'urgent_care': 'Clinic', 'medical_center': 'Clinic', 'doctor': 'Doctor',
+    'dentist': 'Dentist', 'veterinarian': 'Vet', 'gym': 'Gym', 'fitness_center': 'Gym', 'movie_theater': 'Cinema',
+    'museum': 'Museum', 'park': 'Park', 'campground': 'Campground', 'rv_park': 'RV park', 'golf_course': 'Golf course',
+    'bowling_alley': 'Bowling', 'car_rental': 'Car rental', 'mobile_phone_store': 'Phone store', 'optometrist': 'Optician',
+    'church': 'Church / place of worship', 'place_of_worship': 'Church / place of worship', 'school': 'School',
+    'storage_facility': 'Storage', 'self_storage': 'Storage', 'jewelry_store': 'Jewelry store', 'gift_shop': 'Gift shop',
+}
+
+
+def overture_release():
+    """Newest release folder in Overture's public S3 bucket (release/YYYY-MM-DD.N/), from the bucket listing."""
+    url = 'https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/?list-type=2&prefix=release/&delimiter=/'
+    req = urllib.request.Request(url, headers={'User-Agent': 'highlander-launcher build'})
+    xml = urllib.request.urlopen(req, timeout=60).read().decode('utf-8', 'replace')
+    rels = re.findall(r'<Prefix>release/(\d{4}-\d{2}-\d{2}\.\d+)/</Prefix>', xml)
+    if not rels:
+        raise RuntimeError('no Overture releases listed')
+    return max(rels)
+
+
+def overture_query(theme_type, cols_want, where, cache):
+    """Rows from one Overture theme inside Colorado, as dicts. Uses only the columns this release has."""
+    import duckdb
+    rel = overture_release()
+    path = os.path.join(cache, 'overture-%s-%s.json' % (theme_type.replace('/', '-').replace('=', ''), rel)) if cache else ''
+    if path and os.path.exists(path):
+        print('overture %s %s: from cache' % (theme_type, rel))
+        return json.load(open(path))
+    con = duckdb.connect()
+    con.execute("INSTALL httpfs; LOAD httpfs; SET s3_region='us-west-2';")
+    src = "read_parquet('s3://overturemaps-us-west-2/release/%s/%s/*', hive_partitioning=0)" % (rel, theme_type)
+    have = {r[0] for r in con.execute('DESCRIBE SELECT * FROM %s' % src).fetchall()}
+    sel = ['(bbox.xmin + bbox.xmax) / 2 AS lon', '(bbox.ymin + bbox.ymax) / 2 AS lat']
+    for need, expr in cols_want:
+        if need in have:
+            sel.append(expr)
+    q = 'SELECT %s FROM %s WHERE bbox.xmin > %f AND bbox.xmax < %f AND bbox.ymin > %f AND bbox.ymax < %f%s' % (
+        ', '.join(sel), src, CO['west'], CO['east'], CO['south'], CO['north'], (' AND ' + where(have)) if where else '')
+    t0 = time.time()
+    cur = con.execute(q)
+    names = [d[0] for d in cur.description]
+    out = [dict(zip(names, r)) for r in cur.fetchall()]
+    print('overture %s %s: %d rows in %.0f s' % (theme_type, rel, len(out), time.time() - t0))
+    if path:
+        os.makedirs(cache, exist_ok=True)
+        json.dump(out, open(path, 'w'), default=str)
+    return out
+
+
+def add_overture(rows, cats, cities, idx, cache):
+    try:
+        ov = overture_query('theme=places/type=place', [
+            ('names', 'names.primary AS name'), ('basic_category', 'basic_category AS cat'), ('confidence', 'confidence AS conf'),
+            ('phones', 'phones[1] AS phone'), ('websites', 'websites[1] AS web'), ('addresses', 'addresses[1].freeform AS addr'),
+            ('addresses', 'addresses[1].locality AS city'), ('operating_status', 'operating_status AS status'),
+        ], lambda have: 'confidence >= 0.6', cache)
+    except Exception as e:
+        print('::warning::Overture places not added: %s' % e)
+        return
+    grid = {}
+    for r in rows:
+        grid.setdefault((r[2] // 200, r[3] // 200), []).append(r)   # cells about 200 m
+
+    def near(lat5, lon5):
+        gy, gx = lat5 // 200, lon5 // 200
+        for y in (gy - 1, gy, gy + 1):
+            for x in (gx - 1, gx, gx + 1):
+                for r in grid.get((y, x), ()):
+                    yield r
+
+    enriched = added = closed = 0
+    seen, per_cat = set(), {}
+    for o in ov:
+        name = (o.get('name') or '').strip()
+        if not name or o.get('lat') is None:
+            continue
+        if str(o.get('status') or 'open').lower() not in ('open', 'none', ''):
+            closed += 1
+            continue
+        lat5, lon5 = round(o['lat'] * 1e5), round(o['lon'] * 1e5)
+        w = words(name)
+        lname = loose_name(name)
+        match = None
+        for r in near(lat5, lon5):
+            d = dist_m(o['lat'], o['lon'], r[2] / 1e5, r[3] / 1e5)
+            if d <= 90 and ((w and w & words(r[0])) or loose_name(r[0]) == lname):
+                match = r
+                break
+        det = {}
+        if o.get('phone'):
+            t = fmt_phone(o['phone'])
+            if t:
+                det['t'] = t
+        if o.get('web'):
+            wb = fmt_web(o['web'])
+            if '.' in wb:
+                det['w'] = wb
+        if match is not None:
+            if det:
+                set_det(match, det)
+                enriched += 1
+            continue
+        cat = OV_CAT.get(str(o.get('cat') or ''))
+        if not cat or (o.get('conf') or 0) < 0.8:
+            continue
+        key = (lname, lat5 // 30, lon5 // 30)
+        if key in seen:
+            continue
+        seen.add(key)
+        det['x'] = 'o'
+        addr = re.sub(r',.*$', '', str(o.get('addr') or ''))[:60]
+        addr = addr.title() if addr.isupper() else addr
+        city = str(o.get('city') or '').strip()
+        city = city.title() if city.isupper() else city
+        row = [name[:80], idx(cats, cat), lat5, lon5, addr, idx(cities, city)]
+        set_det(row, det)
+        rows.append(row)
+        grid.setdefault((lat5 // 200, lon5 // 200), []).append(row)
+        per_cat[cat] = per_cat.get(cat, 0) + 1
+        added += 1
+    print('overture: %d places added, %d OSM places got a phone or website, %d closed skipped' % (added, enriched, closed))
+    print('overture added by category:', sorted(per_cat.items(), key=lambda kv: -kv[1])[:30])
+
+
+def loose_name(n):
+    return re.sub(r'[^a-z0-9]', '', n.lower().replace("'", '').replace('ck', 'k'))
+
+
+# ---- Wikipedia blurbs for places with a wikipedia or wikidata tag ----
+WIKI_UA = {'User-Agent': 'highlander-launcher/1.0 (personal car launcher build; github.com/r1cky08)'}
+
+
+def wiki_get(url):
+    for i in range(4):
+        try:
+            return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=WIKI_UA), timeout=60))
+        except Exception:
+            time.sleep(2 + i * 3)
+    return {}
+
+
+def clean_blurb(t):
+    t = re.sub(r'\s*\([^()]*(?:/|;|pronounc|listen|born|née)[^()]*\)', '', t or '')
+    t = re.sub(r'\s+', ' ', t).strip()
+    parts = re.split(r'(?<=[a-z0-9\)])\. (?=[A-Z])', t)
+    out = parts[0].rstrip('.') + '.'
+    if len(parts) > 1 and len(out) + len(parts[1]) < 230:
+        out += ' ' + parts[1].rstrip('.') + '.'
+    return out if len(out) <= 260 else out[:257].rsplit(' ', 1)[0] + '…'
+
+
+def add_blurbs(refs, cache):
+    """refs: list of (row, title or '', qid or ''). Adds details 's' to rows Wikipedia has a summary for."""
+    if not refs:
+        return
+    cpath = os.path.join(cache, 'wiki.json') if cache else ''
+    store = json.load(open(cpath)) if cpath and os.path.exists(cpath) else {'q': {}, 't': {}}
+    try:
+        qids = sorted({q for _, t, q in refs if q and not t and q not in store['q']})
+        for i in range(0, len(qids), 50):
+            j = wiki_get('https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=sitelinks&sitefilter=enwiki&ids=' + '|'.join(qids[i:i + 50]))
+            for q in qids[i:i + 50]:
+                store['q'][q] = (((j.get('entities') or {}).get(q) or {}).get('sitelinks') or {}).get('enwiki', {}).get('title', '')
+            time.sleep(0.2)
+        titles = sorted({(t or store['q'].get(q, '')) for _, t, q in refs} - {''} - set(store['t']))
+        for i in range(0, len(titles), 20):
+            batch = titles[i:i + 20]
+            j = wiki_get('https://en.wikipedia.org/w/api.php?action=query&format=json&prop=extracts&exintro=1&explaintext=1&redirects=1&titles='
+                         + urllib.parse.quote('|'.join(batch)))
+            qy = j.get('query') or {}
+            alias = {}
+            for k in ('normalized', 'redirects'):
+                for m in qy.get(k) or []:
+                    alias[m['from']] = m['to']
+            got = {p.get('title'): p.get('extract') or '' for p in (qy.get('pages') or {}).values()}
+            for t in batch:
+                x = t
+                for _ in range(3):
+                    x = alias.get(x, x)
+                store['t'][t] = clean_blurb(got.get(x, '')) if got.get(x) else ''
+            time.sleep(0.2)
+    except Exception as e:
+        print('::warning::Wikipedia blurbs incomplete: %s' % e)
+    n = 0
+    for row, t, q in refs:
+        b = store['t'].get(t or store['q'].get(q, ''), '')
+        if b and len(b) > 30:
+            set_det(row, {'s': b})
+            n += 1
+    print('wikipedia blurbs: %d of %d tagged places' % (n, len(refs)))
+    if cpath:
+        os.makedirs(cache, exist_ok=True)
+        json.dump(store, open(cpath, 'w'))
+
+
 def download(path):
     if os.path.exists(path):
         return
@@ -156,7 +484,7 @@ def merge_e0(rows, stations, cats, cities, idx):
             continue
         done_s.add(si)
         done_r.add(rid)
-        r[6:] = [stations[si]['grades']]
+        set_e0(r, stations[si]['grades'])
     for si, s in enumerate(stations):
         if si not in done_s:
             rows.append([s['name'], gas, round(s['lat'] * 1e5), round(s['lon'] * 1e5), s['addr'], idx(cities, s['city']), s['grades']])
@@ -184,7 +512,7 @@ def add_extras(rows, cats, cities, idx, path):
                 and words(x['name']) & words(r[0])]
         if near:
             if x.get('e0'):
-                near[0][6:] = [x['e0']]
+                set_e0(near[0], x['e0'])
             continue
         rows.append([x['name'], cat, round(x['lat'] * 1e5), round(x['lon'] * 1e5), x.get('addr', ''), idx(cities, x.get('city', ''))]
                     + ([x['e0']] if x.get('e0') else []))
@@ -199,6 +527,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     fab = osmium.geom.WKBFactory()
     cats, cities, rows, seen, unnamed = {}, {'': 0}, [], {}, []
+    wiki = {}   # id(row) -> (row, title, qid)
+    cache = os.environ.get('PLACES_CACHE', '')
 
     def idx(table, value):
         if value not in table:
@@ -231,7 +561,12 @@ def main():
             row = seen[key] = [name, idx(cats, cat), round(lat * 1e5), round(lon * 1e5), addr[:60], idx(cities, city)]
             rows.append(row)
         if 'yes' in (tags.get('fuel:ethanol_free'), tags.get('fuel:e0')):
-            row[6:] = ['yes']
+            set_e0(row, 'yes')
+        set_det(row, details(tags))
+        wp, qid = (tags.get('wikipedia') or '').strip(), (tags.get('wikidata') or '').strip()
+        title = wp[3:].strip() if wp.lower().startswith('en:') else ''
+        if (title or re.match(r'^Q\d+$', qid)) and id(row) not in wiki:
+            wiki[id(row)] = (row, title, qid if re.match(r'^Q\d+$', qid) else '')
 
     fp = (osmium.FileProcessor(pbf)
           .with_locations()
@@ -254,8 +589,14 @@ def main():
     gas = idx(cats, 'Gas station')
     print('gas stations on the map: %d (%d had no name)' % (sum(r[1] == gas for r in rows), len(unnamed)))
     add_ethanol_free(rows, cats, cities, idx)
+    add_blurbs(list(wiki.values()), cache)
+    add_overture(rows, cats, cities, idx, cache)
     add_extras(rows, cats, cities, idx, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'extra_places.json'))
+    trim_rows(rows)
     rows.sort(key=lambda r: r[0].lower())
+    nd = sum(len(r) > 7 for r in rows)
+    print('places with card details: %d (hours %d, phone %d, blurbs %d)' % (nd, sum(len(r) > 7 and 'h' in r[7] for r in rows),
+          sum(len(r) > 7 and 't' in r[7] for r in rows), sum(len(r) > 7 and 's' in r[7] for r in rows)))
     data = {'v': 1, 'date': stamp, 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'cats': [c for c, _ in sorted(cats.items(), key=lambda kv: kv[1])],
             'cities': [c for c, _ in sorted(cities.items(), key=lambda kv: kv[1])], 'p': rows}
     with open(os.path.join(out_dir, 'places.json'), 'w', encoding='utf-8') as f:

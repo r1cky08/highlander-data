@@ -21,8 +21,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install osmium shapely
+      - run: pip install osmium shapely duckdb
+      # Overture places (monthly releases) and Wikipedia blurbs are kept between runs for a week.
+      - name: Week number
+        id: week
+        run: echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/pcache
+          key: pcache-${{ steps.week.outputs.week }}
       - run: python fetch_places.py out /tmp/colorado-latest.osm.pbf
+        env:
+          PLACES_CACHE: /tmp/pcache
       - run: python package.py
       - name: Publish
         env:
