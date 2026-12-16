@@ -280,6 +280,11 @@ OV_SKIP = ('contractor', 'plumb', 'electrician', 'landscap', 'roofing', 'real_es
            'locksmith', 'towing', 'transportation', 'bus_stop', 'taxi', 'land_feature', 'natural', 'street', 'road',
            'parking', 'utility', 'atv_trail')
 
+# Unmapped labels worth keeping (the rest are mostly offices and suppliers; the unit's updater refuses lists over
+# 20 MB unpacked, so the list has to stay lean: 205k places with every label came to 23.9 MB)
+OWN_KEEP = {'Animal or pet service', 'Health care', 'Specialized health care', 'Government office', 'Medical service',
+            'Outpatient care facility', 'Food and beverage store', 'Second hand store', 'Specialty store'}
+
 
 def _ov_labels(o):
     """Overture category labels of one place, most specific first."""
@@ -426,7 +431,7 @@ def add_overture(rows, cats, cities, idx, cache):
             dropped[lab] = dropped.get(lab, 0) + 1
             continue
         if how == 'own':
-            if not str(o.get('addr') or '').strip()[:1].isdigit():   # a street number: a storefront, not a service area
+            if cat not in OWN_KEEP or not str(o.get('addr') or '').strip()[:1].isdigit():   # a street number: a storefront
                 dropped[lab] = dropped.get(lab, 0) + 1
                 continue
             own[cat] = own.get(cat, 0) + 1
@@ -435,6 +440,7 @@ def add_overture(rows, cats, cities, idx, cache):
         if key in seen:
             continue
         seen.add(key)
+        det.pop('w', None)   # websites only on OSM places (size); the phone stays
         det['x'] = 'o'
         addr = re.sub(r',.*$', '', str(o.get('addr') or ''))[:60]
         addr = addr.title() if addr.isupper() else addr

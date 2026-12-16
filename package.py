@@ -7,6 +7,8 @@ j = json.loads(data)
 count = len(j['p'])
 e0 = sum(len(r) > 6 and bool(r[6]) for r in j['p'])
 det = sum(len(r) > 7 for r in j['p'])
+if len(data) > 19 * 1024 * 1024:   # the unit's updater refuses over 20 MB unpacked
+    sys.exit('not publishing: places.json is %.1f MB' % (len(data) / 1048576))
 if count < 50000 or e0 < 100 or j['date'] == 'unknown':
     sys.exit('not publishing: %d places, %d ethanol-free, map date %s' % (count, e0, j['date']))
 with open('out/places.json.gz', 'wb') as f:
