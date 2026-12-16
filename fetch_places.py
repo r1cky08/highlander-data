@@ -50,7 +50,8 @@ KEEP = {
                 'playground', 'pitch', 'ice_rink', 'water_park', 'marina', 'dog_park', 'bowling_alley', 'trampoline_park'},
     'place': {'city', 'town', 'village', 'hamlet', 'suburb', 'neighbourhood', 'locality'},
     'aeroway': {'aerodrome'},
-    'natural': {'peak'},
+    'natural': {'peak', 'hot_spring'},
+    'highway': {'trailhead'}, 'waterway': {'waterfall'},   # read only in the nodes pass below (164)
 }
 LABEL = {
     'fuel': 'Gas station', 'fast_food': 'Fast food', 'supermarket': 'Grocery store', 'convenience': 'Convenience store',
@@ -69,7 +70,7 @@ LABEL = {
     'picnic_site': 'Picnic area', 'golf_course': 'Golf course', 'sports_centre': 'Sports center',
     'fitness_centre': 'Gym', 'swimming_pool': 'Pool', 'nature_reserve': 'Nature reserve', 'ice_rink': 'Ice rink',
     'water_park': 'Water park', 'dog_park': 'Dog park', 'bowling_alley': 'Bowling', 'aerodrome': 'Airport',
-    'peak': 'Mountain peak', 'city': 'City', 'town': 'Town', 'village': 'Village', 'hamlet': 'Community',
+    'peak': 'Mountain peak', 'hot_spring': 'Hot spring', 'waterfall': 'Waterfall', 'trailhead': 'Trailhead', 'city': 'City', 'town': 'Town', 'village': 'Village', 'hamlet': 'Community',
     'suburb': 'Neighborhood', 'neighbourhood': 'Neighborhood', 'locality': 'Place', 'arts_centre': 'Arts center',
     'events_venue': 'Event venue', 'food_court': 'Food court', 'social_facility': 'Social services',
     'animal_shelter': 'Animal shelter', 'trampoline_park': 'Trampoline park', 'estate_agent': 'Real estate office',
@@ -85,9 +86,17 @@ def label(key, value):
     return value.replace('_', ' ').replace(';', ', ').capitalize()
 
 
+# 164 (outdoors chips): worth listing even without a name; the list shows the category as the name
+UNNAMED_OK = {'Campground', 'RV park', 'Trailhead', 'Viewpoint', 'Hot spring', 'Waterfall'}
+
+
 def classify(tags):
     if tags.get('amenity') == 'fuel':   # a station with a store is still a gas station
         return 'Gas station'
+    if tags.get('highway') == 'trailhead':   # often also amenity=parking: the trailhead is what matters
+        return 'Trailhead'
+    if tags.get('waterway') == 'waterfall':
+        return 'Waterfall'
     for k in KEYS:
         v = tags.get(k)
         if v is None:
@@ -179,7 +188,8 @@ def details(tags):
     if tags.get('place') and pop.isdigit() and int(pop) > 0:
         d['pop'] = int(pop)
     e = feet(tags.get('ele'))
-    if e > 2000 and (tags.get('natural') or tags.get('place') or tags.get('tourism') in ('viewpoint', 'camp_site')):
+    if e > 2000 and (tags.get('natural') or tags.get('place') or tags.get('tourism') in ('viewpoint', 'camp_site', 'caravan_site', 'picnic_site')
+                     or tags.get('highway') == 'trailhead' or tags.get('waterway') == 'waterfall'):
         d['e'] = e
     return d
 
@@ -235,6 +245,84 @@ OV_CAT = {
 }
 
 
+# Dec 16: Overture's basic_category / taxonomy labels changed in 2026 (the old categories property was removed in
+# September), so many OV_CAT keys stopped matching and those businesses were dropped (no vets, dentists, banks...).
+# Now: try basic_category, taxonomy primary and the hierarchy (most specific first) against OV_CAT, then keywords;
+# anything still unmapped with confidence 0.8+ and a street address is kept under a readable label of its own label,
+# so name search finds it.
+OV_KEYWORDS = [
+    ('veterin', 'Vet'), ('animal_hospital', 'Vet'), ('pet_hospital', 'Vet'), ('dentist', 'Dentist'), ('dental', 'Dentist'),
+    ('orthodont', 'Dentist'), ('pharmac', 'Pharmacy'), ('drugstore', 'Pharmacy'), ('urgent_care', 'Clinic'),
+    ('clinic', 'Clinic'), ('hospital', 'Hospital'), ('physician', 'Doctor'), ('doctor', 'Doctor'), ('chiropract', 'Doctor'),
+    ('optometr', 'Optician'), ('eyewear', 'Optician'), ('credit_union', 'Bank'), ('bank', 'Bank'), ('atm', 'ATM'),
+    ('grocery', 'Grocery store'), ('supermarket', 'Grocery store'), ('convenience', 'Convenience store'),
+    ('gas_station', 'Gas station'), ('fuel', 'Gas station'), ('tire', 'Tire shop'), ('car_wash', 'Car wash'),
+    ('auto_parts', 'Auto parts'), ('car_dealer', 'Car dealer'), ('auto_dealer', 'Car dealer'), ('auto_repair', 'Auto repair'),
+    ('automotive_repair', 'Auto repair'), ('car_repair', 'Auto repair'), ('auto_body', 'Auto repair'), ('oil_change', 'Auto repair'),
+    ('hair', 'Hair salon'), ('barber', 'Hair salon'), ('nail', 'Beauty salon'), ('beauty', 'Beauty salon'), ('spa', 'Beauty salon'),
+    ('laundr', 'Laundromat'), ('dry_clean', 'Dry cleaner'), ('post_office', 'Post office'), ('library', 'Library'),
+    ('pet_store', 'Pet store'), ('pet_supplies', 'Pet store'), ('hardware', 'Hardware store'), ('home_improvement', 'Hardware store'),
+    ('liquor', 'Liquor store'), ('cannabis', 'Dispensary'), ('florist', 'Florist'), ('bookstore', 'Bookstore'), ('book_store', 'Bookstore'),
+    ('pizza', 'Restaurant'), ('restaurant', 'Restaurant'), ('eatery', 'Restaurant'), ('fast_food', 'Fast food'),
+    ('coffee', 'Cafe'), ('cafe', 'Cafe'), ('bakery', 'Bakery'), ('brewery', 'Bar'), ('bar', 'Bar'), ('pub', 'Pub'),
+    ('hotel', 'Hotel'), ('motel', 'Motel'), ('inn', 'Hotel'), ('gym', 'Gym'), ('fitness', 'Gym'), ('storage', 'Storage'),
+    ('church', 'Church / place of worship'), ('worship', 'Church / place of worship'), ('school', 'School'),
+    ('cinema', 'Cinema'), ('movie_theater', 'Cinema'), ('museum', 'Museum'), ('park', 'Park'), ('campground', 'Campground'),
+    ('rv_park', 'RV park'), ('golf', 'Golf course'), ('bowling', 'Bowling'), ('car_rental', 'Car rental'),
+    ('mobile_phone', 'Phone store'), ('jewel', 'Jewelry store'), ('gift', 'Gift shop'), ('clothing', 'Clothing store'),
+    ('shoe', 'Shoe store'), ('furniture', 'Furniture store'), ('electronics', 'Electronics store'), ('sporting', 'Sporting goods'),
+    ('department_store', 'Department store'), ('discount', 'Discount store'),
+]
+# Usually home-based or not a place you drive to: not added when unmapped (still used to enrich OSM places)
+OV_SKIP = ('contractor', 'plumb', 'electrician', 'landscap', 'roofing', 'real_estate', 'consult', 'home_service', 'cleaning_service',
+           'event', 'structure', 'geography', 'residential', 'apartment', 'housing', 'mobile_home', 'photographer', 'web_design',
+           'marketing', 'software', 'internet', 'online', 'delivery', 'mover', 'handyman', 'painter', 'carpet', 'pest_control',
+           'locksmith', 'towing', 'transportation', 'bus_stop', 'taxi', 'land_feature', 'natural', 'street', 'road',
+           'parking', 'utility', 'atv_trail')
+
+
+def _ov_labels(o):
+    """Overture category labels of one place, most specific first."""
+    out = []
+    for k in ('cat', 'tprim', 'ocat'):
+        v = o.get(k)
+        if v:
+            out.append(str(v))
+    h = o.get('thier')
+    if isinstance(h, str):
+        h = re.findall(r'[a-z0-9_]+', h)
+    for v in reversed(list(h or [])):
+        out.append(str(v))
+    return [x.lower() for x in out if x and x.lower() not in ('none', 'null')]
+
+
+def _kw_hit(kw, label):
+    """Keyword on word boundaries ('_'): short words whole ('park' not 'parking', 'atm' not 'treatment'),
+    longer ones as a word start ('veterin' finds 'veterinarian')."""
+    tail = '' if len(kw) >= 6 else '(?:_|$)'
+    return re.search(r'(?:^|_)' + re.escape(kw) + tail, label) is not None
+
+
+def ov_category(o):
+    """(category, how): how is 'map' (OV_CAT), 'kw' (keyword), 'own' (readable label) or None (dropped)."""
+    labels = _ov_labels(o)
+    for l in labels:
+        if l in OV_CAT:
+            return OV_CAT[l], 'map'
+    for l in labels:
+        if 'food_bank' in l or 'blood_bank' in l:
+            continue
+        for kw, cat in OV_KEYWORDS:
+            if _kw_hit(kw, l):
+                return cat, 'kw'
+    if not labels:
+        return None, None
+    l = labels[0]
+    if any(sk in x for x in labels for sk in OV_SKIP):
+        return None, None
+    return l.replace('_', ' ').strip().capitalize()[:40], 'own'
+
+
 def overture_release():
     """Newest release folder in Overture's public S3 bucket (release/YYYY-MM-DD.N/), from the bucket listing."""
     url = 'https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/?list-type=2&prefix=release/&delimiter=/'
@@ -250,7 +338,7 @@ def overture_query(theme_type, cols_want, where, cache):
     """Rows from one Overture theme inside Colorado, as dicts. Uses only the columns this release has."""
     import duckdb
     rel = overture_release()
-    path = os.path.join(cache, 'overture-%s-%s.json' % (theme_type.replace('/', '-').replace('=', ''), rel)) if cache else ''
+    path = os.path.join(cache, 'overture-%s-%s-v2.json' % (theme_type.replace('/', '-').replace('=', ''), rel)) if cache else ''   # v2: taxonomy columns (Dec 16)
     if path and os.path.exists(path):
         print('overture %s %s: from cache' % (theme_type, rel))
         return json.load(open(path))
@@ -279,6 +367,7 @@ def add_overture(rows, cats, cities, idx, cache):
     try:
         ov = overture_query('theme=places/type=place', [
             ('names', 'names.primary AS name'), ('basic_category', 'basic_category AS cat'), ('confidence', 'confidence AS conf'),
+            ('taxonomy', 'taxonomy.primary AS tprim'), ('taxonomy', 'taxonomy.hierarchy AS thier'), ('categories', 'categories.primary AS ocat'),
             ('phones', 'phones[1] AS phone'), ('websites', 'websites[1] AS web'), ('addresses', 'addresses[1].freeform AS addr'),
             ('addresses', 'addresses[1].locality AS city'), ('operating_status', 'operating_status AS status'),
         ], lambda have: 'confidence >= 0.6', cache)
@@ -298,6 +387,7 @@ def add_overture(rows, cats, cities, idx, cache):
 
     enriched = added = closed = 0
     seen, per_cat = set(), {}
+    dropped, own, hows = {}, {}, {}
     for o in ov:
         name = (o.get('name') or '').strip()
         if not name or o.get('lat') is None:
@@ -328,9 +418,19 @@ def add_overture(rows, cats, cities, idx, cache):
                 set_det(match, det)
                 enriched += 1
             continue
-        cat = OV_CAT.get(str(o.get('cat') or ''))
-        if not cat or (o.get('conf') or 0) < 0.8:
+        if (o.get('conf') or 0) < 0.8:
             continue
+        cat, how = ov_category(o)
+        lab = (_ov_labels(o) or ['(none)'])[0]
+        if not cat:
+            dropped[lab] = dropped.get(lab, 0) + 1
+            continue
+        if how == 'own':
+            if not str(o.get('addr') or '').strip()[:1].isdigit():   # a street number: a storefront, not a service area
+                dropped[lab] = dropped.get(lab, 0) + 1
+                continue
+            own[cat] = own.get(cat, 0) + 1
+        hows[how] = hows.get(how, 0) + 1
         key = (lname, lat5 // 30, lon5 // 30)
         if key in seen:
             continue
@@ -348,6 +448,11 @@ def add_overture(rows, cats, cities, idx, cache):
         added += 1
     print('overture: %d places added, %d OSM places got a phone or website, %d closed skipped' % (added, enriched, closed))
     print('overture added by category:', sorted(per_cat.items(), key=lambda kv: -kv[1])[:30])
+    print('overture added by how:', hows)
+    print('overture own labels (top 40):', sorted(own.items(), key=lambda kv: -kv[1])[:40])
+    print('overture dropped at 0.8+ (top 40):', sorted(dropped.items(), key=lambda kv: -kv[1])[:40])
+    vet = [r for r in rows if 'veterinary hospital associates' in r[0].lower()]
+    print('check: Veterinary Hospital Associates:', vet[:2] or 'missing')
 
 
 def loose_name(n):
@@ -527,6 +632,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     fab = osmium.geom.WKBFactory()
     cats, cities, rows, seen, unnamed = {}, {'': 0}, [], {}, []
+    unnamed_out = []   # 164: outdoors places kept without a name
     wiki = {}   # id(row) -> (row, title, qid)
     cache = os.environ.get('PLACES_CACHE', '')
 
@@ -543,8 +649,13 @@ def main():
             name = tags.get('operator') or 'Gas station'
             unnamed.append(1)
         cat = classify(tags)
-        if not name or not cat:
+        if not cat:
             return
+        if not name:
+            if cat not in UNNAMED_OK:
+                return
+            name = cat
+            unnamed_out.append(1)
         name = name.strip()[:80]
         key = (name.lower(), round(lat, 3), round(lon, 3))   # same place mapped as a point and a building
         if key in seen:
@@ -583,6 +694,17 @@ def main():
             except Exception:
                 continue
             add(tags, pt.y, pt.x)
+
+    # 164: trailheads (highway=trailhead) and waterfalls (waterway=waterfall) are mostly single points under keys the pass
+    # above does not read (a key filter on highway or waterway would pass every road and stream), so a nodes-only pass.
+    fp2 = (osmium.FileProcessor(pbf, osmium.osm.NODE)
+           .with_filter(osmium.filter.TagFilter(('highway', 'trailhead'), ('waterway', 'waterfall'))))
+    for obj in fp2:
+        if obj.location.valid():
+            add(dict(obj.tags), obj.location.lat, obj.location.lon)
+    out_cats = {idx(cats, c) for c in ('Trailhead', 'Waterfall', 'Hot spring', 'Campground', 'Viewpoint')}
+    print('outdoors: %d trailheads/waterfalls/hot springs/campgrounds/viewpoints, %d of them unnamed'
+          % (sum(r[1] in out_cats for r in rows), len(unnamed_out)))
 
     stamp = osmium.io.Reader(pbf).header().get('osmosis_replication_timestamp', 'unknown')
     print('map data current as of %s' % stamp)
